@@ -1,0 +1,437 @@
+name: Build APK
+on:
+  workflow_dispatch:
+  push:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project files
+        run: |
+          mkdir -p proj/app
+          cat > proj/app/build.gradle.kts <<'KT_EOF'
+          plugins {
+              id("com.android.application")
+              id("org.jetbrains.kotlin.android")
+          }
+          android {
+              namespace = "com.example.brightnessscheduler"
+              compileSdk = 35
+              defaultConfig {
+                  applicationId = "com.example.brightnessscheduler"
+                  minSdk = 26
+                  targetSdk = 35
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions { jvmTarget = "17" }
+          }
+          KT_EOF
+          mkdir -p proj/app/src/main
+          cat > proj/app/src/main/AndroidManifest.xml <<'KT_EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.WRITE_SETTINGS" />
+              <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" />
+              <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
+
+              <application
+                  android:label="Brightness Scheduler"
+                  android:theme="@android:style/Theme.Material.NoActionBar">
+
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <receiver android:name=".BrightnessReceiver" android:exported="false" />
+
+                  <receiver android:name=".BootReceiver" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.BOOT_COMPLETED" />
+                          <action android:name="android.intent.action.TIME_SET" />
+                          <action android:name="android.intent.action.TIMEZONE_CHANGED" />
+                          <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+                      </intent-filter>
+                  </receiver>
+              </application>
+          </manifest>
+          KT_EOF
+          mkdir -p proj/app/src/main/java/com/example/brightnessscheduler
+          cat > proj/app/src/main/java/com/example/brightnessscheduler/MainActivity.kt <<'KT_EOF'
+          package com.example.brightnessscheduler
+
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.app.TimePickerDialog
+          import android.content.Intent
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.view.Gravity
+          import android.widget.*
+
+          class MainActivity : Activity() {
+
+              private lateinit var root: LinearLayout
+              private val gray = Color.parseColor("#8A8A8A")
+              private val light = Color.parseColor("#2A2A2A")
+              private val thin: Typeface = Typeface.create("sans-serif-light", Typeface.NORMAL)
+
+              // Display order Mon..Sun with matching bits
+              private val letters = listOf("M", "T", "W", "T", "F", "S", "S")
+              private val bits = listOf(2, 4, 8, 16, 32, 64, 1)
+              private val names = listOf("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
+
+              override fun onCreate(b: Bundle?) {
+                  super.onCreate(b)
+                  window.statusBarColor = Color.BLACK
+                  window.navigationBarColor = Color.BLACK
+                  val scroll = ScrollView(this).apply { setBackgroundColor(Color.BLACK); fitsSystemWindows = true }
+                  root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(24), dp(16), dp(24), dp(32))
+                  }
+                  scroll.addView(root)
+                  setContentView(scroll)
+              }
+
+              override fun onResume() {
+                  super.onResume()
+                  Scheduler.scheduleAll(this)
+                  Scheduler.applyCurrent(this)
+                  render()
+              }
+
+              private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
+
+              private fun tv(s: String, size: Float, color: Int = Color.WHITE, light: Boolean = false) =
+                  TextView(this).apply {
+                      text = s; textSize = size; setTextColor(color)
+                      if (light) typeface = thin
+                  }
+
+              private fun summary(days: Int): String = when (days) {
+                  127 -> "Every day"
+                  62 -> "Weekdays"
+                  65 -> "Weekends"
+                  else -> bits.indices.filter { days and bits[it] != 0 }.joinToString(" ") { names[it] }
+              }
+
+              private fun render() {
+                  root.removeAllViews()
+
+                  // Header
+                  val header = LinearLayout(this).apply { gravity = Gravity.CENTER_VERTICAL }
+                  header.addView(tv("Brightness", 30f, light = true), LinearLayout.LayoutParams(0, -2, 1f))
+                  header.addView(tv("+", 40f, light = true).apply {
+                      setPadding(dp(12), 0, dp(4), 0)
+                      setOnClickListener { editor(null) }
+                  })
+                  root.addView(header)
+
+                  // Permission prompts (only when needed)
+                  if (!Settings.System.canWrite(this)) {
+                      root.addView(link("Allow changing brightness  ›") {
+                          startActivity(Intent(Settings.ACTION_MANAGE_WRITE_SETTINGS, Uri.parse("package:$packageName")))
+                      })
+                  }
+                  if (!Scheduler.canUseExact(this)) {
+                      root.addView(link("Allow exact timing  ›") {
+                          startActivity(Intent(Settings.ACTION_REQUEST_SCHEDULE_EXACT_ALARM, Uri.parse("package:$packageName")))
+                      })
+                  }
+
+                  // Rows
+                  val entries = Store.load(this)
+                  if (entries.isEmpty()) {
+                      root.addView(tv("Tap + to add a time.", 15f, gray).apply { setPadding(0, dp(32), 0, 0) })
+                  }
+                  for (e in entries) {
+                      val row = LinearLayout(this).apply {
+                          gravity = Gravity.CENTER_VERTICAL
+                          setPadding(0, dp(18), 0, dp(18))
+                          alpha = if (e.enabled) 1f else 0.4f
+                          setOnClickListener { editor(e) }
+                      }
+                      val col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                      col.addView(tv("%02d:%02d".format(e.hour, e.minute), 40f, light = true))
+                      col.addView(tv("${e.percent}%  ·  ${summary(e.days)}", 14f, gray))
+                      row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+                      row.addView(Switch(this).apply {
+                          isChecked = e.enabled
+                          setOnCheckedChangeListener { _, on ->
+                              Store.save(this@MainActivity,
+                                  Store.load(this@MainActivity).map { if (it.id == e.id) it.copy(enabled = on) else it })
+                              Scheduler.scheduleAll(this@MainActivity)
+                              Scheduler.applyCurrent(this@MainActivity)
+                              render()
+                          }
+                      })
+                      root.addView(row)
+                      root.addView(android.view.View(this).apply { setBackgroundColor(light) },
+                          LinearLayout.LayoutParams(-1, dp(1)))
+                  }
+
+                  root.addView(tv("Scheduled changes turn off adaptive brightness.", 12f, gray)
+                      .apply { setPadding(0, dp(24), 0, 0) })
+              }
+
+              private fun link(label: String, onClick: () -> Unit) =
+                  tv(label, 15f, Color.parseColor("#6EA8FE")).apply {
+                      setPadding(0, dp(14), 0, dp(4)); setOnClickListener { onClick() }
+                  }
+
+              private fun styleChip(t: TextView, on: Boolean) {
+                  t.background = GradientDrawable().apply { shape = GradientDrawable.OVAL; setColor(if (on) Color.WHITE else light) }
+                  t.setTextColor(if (on) Color.BLACK else Color.WHITE)
+              }
+
+              private fun editor(existing: Entry?) {
+                  var h = existing?.hour ?: 7
+                  var m = existing?.minute ?: 0
+                  var p = existing?.percent ?: 50
+                  var days = existing?.days ?: 127
+
+                  val box = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(dp(24), dp(20), dp(24), dp(8))
+                  }
+
+                  val timeView = tv("%02d:%02d".format(h, m), 48f, light = true).apply { gravity = Gravity.CENTER }
+                  timeView.setOnClickListener {
+                      TimePickerDialog(this, android.R.style.Theme_Material_Dialog_Alert, { _, hh, mm ->
+                          h = hh; m = mm; timeView.text = "%02d:%02d".format(h, m)
+                      }, h, m, true).show()
+                  }
+                  box.addView(timeView)
+
+                  val pctView = tv("$p%", 16f, gray).apply { gravity = Gravity.CENTER; setPadding(0, dp(16), 0, 0) }
+                  box.addView(pctView)
+                  box.addView(SeekBar(this).apply {
+                      max = 99; progress = p - 1
+                      setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                          override fun onProgressChanged(s: SeekBar?, v: Int, u: Boolean) {
+                              p = v + 1; pctView.text = "$p%"
+                          }
+                          override fun onStartTrackingTouch(s: SeekBar?) {}
+                          override fun onStopTrackingTouch(s: SeekBar?) {}
+                      })
+                  })
+
+                  val chips = LinearLayout(this).apply { gravity = Gravity.CENTER; setPadding(0, dp(20), 0, dp(8)) }
+                  val chipViews = letters.indices.map { i ->
+                      TextView(this).apply {
+                          text = letters[i]; textSize = 13f; gravity = Gravity.CENTER
+                          layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { setMargins(dp(2), 0, dp(2), 0) }
+                          styleChip(this, days and bits[i] != 0)
+                          setOnClickListener {
+                              val next = days xor bits[i]
+                              if (next != 0) { days = next; styleChip(this, days and bits[i] != 0) } // keep at least one day
+                          }
+                      }
+                  }
+                  chipViews.forEach { chips.addView(it) }
+                  box.addView(chips)
+
+                  AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                      .setView(box)
+                      .setPositiveButton("Save") { _, _ ->
+                          val e = Entry(existing?.id ?: Store.nextId(this), h, m, p, days, existing?.enabled ?: true)
+                          val list = Store.load(this).filterNot { it.id == e.id } + e
+                          Store.save(this, list)
+                          Scheduler.scheduleAll(this)
+                          Scheduler.applyCurrent(this)
+                          render()
+                      }
+                      .setNegativeButton("Cancel", null)
+                      .apply {
+                          if (existing != null) setNeutralButton("Delete") { _, _ ->
+                              Scheduler.cancel(this@MainActivity, existing)
+                              Store.save(this@MainActivity, Store.load(this@MainActivity).filterNot { it.id == existing.id })
+                              Scheduler.applyCurrent(this@MainActivity)
+                              render()
+                          }
+                      }
+                      .show()
+              }
+          }
+          KT_EOF
+          mkdir -p proj/app/src/main/java/com/example/brightnessscheduler
+          cat > proj/app/src/main/java/com/example/brightnessscheduler/Scheduler.kt <<'KT_EOF'
+          package com.example.brightnessscheduler
+
+          import android.app.AlarmManager
+          import android.app.PendingIntent
+          import android.content.BroadcastReceiver
+          import android.content.Context
+          import android.content.Intent
+          import android.os.Build
+          import android.provider.Settings
+          import java.util.Calendar
+
+          /** days: bitmask, Sun=1 Mon=2 Tue=4 Wed=8 Thu=16 Fri=32 Sat=64 (127 = every day). */
+          data class Entry(
+              val id: Int, val hour: Int, val minute: Int,
+              val percent: Int, val days: Int, val enabled: Boolean
+          )
+
+          fun dayBit(calendarDow: Int) = 1 shl (calendarDow - 1)
+
+          object Store {
+              private fun prefs(c: Context) = c.getSharedPreferences("sched", Context.MODE_PRIVATE)
+
+              fun load(c: Context): List<Entry> =
+                  prefs(c).getString("entries2", "")!!
+                      .split(";").filter { it.isNotBlank() }
+                      .map {
+                          val p = it.split(",")
+                          Entry(p[0].toInt(), p[1].toInt(), p[2].toInt(), p[3].toInt(), p[4].toInt(), p[5] == "1")
+                      }
+                      .sortedWith(compareBy({ it.hour }, { it.minute }))
+
+              fun save(c: Context, list: List<Entry>) {
+                  prefs(c).edit().putString("entries2", list.joinToString(";") {
+                      "${it.id},${it.hour},${it.minute},${it.percent},${it.days},${if (it.enabled) 1 else 0}"
+                  }).apply()
+              }
+
+              fun nextId(c: Context): Int {
+                  val n = prefs(c).getInt("next_id", 1)
+                  prefs(c).edit().putInt("next_id", n + 1).apply()
+                  return n
+              }
+          }
+
+          object Scheduler {
+              private fun pi(c: Context, e: Entry): PendingIntent {
+                  val i = Intent(c, BrightnessReceiver::class.java).putExtra("id", e.id)
+                  return PendingIntent.getBroadcast(
+                      c, e.id, i, PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                  )
+              }
+
+              fun cancel(c: Context, e: Entry) {
+                  (c.getSystemService(Context.ALARM_SERVICE) as AlarmManager).cancel(pi(c, e))
+              }
+
+              fun canUseExact(c: Context): Boolean {
+                  val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  return Build.VERSION.SDK_INT < 31 || am.canScheduleExactAlarms()
+              }
+
+              private fun nextTrigger(e: Entry): Long? {
+                  val now = System.currentTimeMillis()
+                  for (d in 0..7) {
+                      val cal = Calendar.getInstance().apply {
+                          add(Calendar.DAY_OF_YEAR, d)
+                          set(Calendar.HOUR_OF_DAY, e.hour); set(Calendar.MINUTE, e.minute)
+                          set(Calendar.SECOND, 0); set(Calendar.MILLISECOND, 0)
+                      }
+                      if (cal.timeInMillis > now && e.days and dayBit(cal.get(Calendar.DAY_OF_WEEK)) != 0)
+                          return cal.timeInMillis
+                  }
+                  return null
+              }
+
+              /** One alarm per enabled entry, for its next matching day. Disabled entries are cancelled. */
+              fun scheduleAll(c: Context) {
+                  val am = c.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+                  for (e in Store.load(c)) {
+                      val t = if (e.enabled) nextTrigger(e) else null
+                      if (t == null) { am.cancel(pi(c, e)); continue }
+                      if (canUseExact(c)) am.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi(c, e))
+                      else am.setAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, t, pi(c, e))
+                  }
+              }
+
+              /** The most recent scheduled point that has already passed (looks back up to a week). */
+              fun currentEntry(c: Context): Entry? {
+                  val list = Store.load(c).filter { it.enabled }
+                  if (list.isEmpty()) return null
+                  val now = Calendar.getInstance()
+                  val nowMin = now.get(Calendar.HOUR_OF_DAY) * 60 + now.get(Calendar.MINUTE)
+                  for (d in 0..7) {
+                      val day = Calendar.getInstance().apply { add(Calendar.DAY_OF_YEAR, -d) }
+                      val bit = dayBit(day.get(Calendar.DAY_OF_WEEK))
+                      val hits = list.filter {
+                          it.days and bit != 0 && (d > 0 || it.hour * 60 + it.minute <= nowMin)
+                      }
+                      if (hits.isNotEmpty()) return hits.maxByOrNull { it.hour * 60 + it.minute }
+                  }
+                  return null
+              }
+
+              fun applyCurrent(c: Context) {
+                  currentEntry(c)?.let { applyBrightness(c, it.percent) }
+              }
+
+              fun applyBrightness(c: Context, percent: Int) {
+                  if (!Settings.System.canWrite(c)) return
+                  val v = (percent.coerceIn(1, 100) * 255 / 100).coerceAtLeast(1)
+                  Settings.System.putInt(c.contentResolver, Settings.System.SCREEN_BRIGHTNESS_MODE,
+                      Settings.System.SCREEN_BRIGHTNESS_MODE_MANUAL)
+                  Settings.System.putInt(c.contentResolver, Settings.System.SCREEN_BRIGHTNESS, v)
+              }
+          }
+
+          class BrightnessReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  val e = Store.load(c).firstOrNull { it.id == i.getIntExtra("id", -1) }
+                  if (e != null && e.enabled) Scheduler.applyBrightness(c, e.percent)
+                  Scheduler.scheduleAll(c) // arm the next occurrence
+              }
+          }
+
+          class BootReceiver : BroadcastReceiver() {
+              override fun onReceive(c: Context, i: Intent) {
+                  Scheduler.scheduleAll(c)
+                  Scheduler.applyCurrent(c)
+              }
+          }
+          KT_EOF
+          cat > proj/build.gradle.kts <<'KT_EOF'
+          plugins {
+              id("com.android.application") version "8.5.2" apply false
+              id("org.jetbrains.kotlin.android") version "1.9.24" apply false
+          }
+          KT_EOF
+          cat > proj/gradle.properties <<'KT_EOF'
+          org.gradle.jvmargs=-Xmx2048m
+          android.useAndroidX=true
+          kotlin.code.style=official
+          KT_EOF
+          cat > proj/settings.gradle.kts <<'KT_EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = "BrightnessScheduler"
+          include(":app")
+          KT_EOF
+      - name: Build
+        working-directory: proj
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: BrightnessScheduler-apk
+          path: proj/app/build/outputs/apk/debug/app-debug.apk
